@@ -135,14 +135,14 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--accent
   <div class="card settings" id="settings" hidden>
     <h2>Connection</h2>
     <p>Your connection details are saved only in this browser on this device. They are never written into this page.</p>
+    <label for="fHost">Server address</label>
+    <input type="text" id="fHost" placeholder="xxxxxxxx.ala.us-east-1.emqxsl.com" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
     <label for="fUser">Username</label>
     <input type="text" id="fUser" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-    <label for="fKey">Key</label>
+    <label for="fKey">Password</label>
     <input type="password" id="fKey" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-    <label for="fCmd">Control feed key</label>
-    <input type="text" id="fCmd" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-    <label for="fStatus">Status feed key</label>
-    <input type="text" id="fStatus" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <label for="fTopic">Topic</label>
+    <input type="text" id="fTopic" placeholder="led" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
     <div class="btns">
       <button class="btn" id="clearBtn">Clear</button>
       <button class="btn main" id="saveBtn">Save</button>
@@ -152,40 +152,26 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--accent
   <p class="credit">Designed by: <b>Abdul-Hafiz Sakr</b></p>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"></script>
 <script>
 (function(){
   var $ = function(id){ return document.getElementById(id); };
-  var STORE = 'ledctl.settings';
-  var cfg = { user:'', key:'', cmd:'led-brightness', status:'led-status' };
+  var STORE = 'ledctl.mqtt';
+  function defaults(){ return { host:'', user:'', pass:'', topic:'led' }; }
+  var cfg = defaults();
   try { var s = JSON.parse(localStorage.getItem(STORE) || 'null'); if (s) { for (var k in s) cfg[k] = s[k]; } } catch (e) {}
   function saveCfg(){ try { localStorage.setItem(STORE, JSON.stringify(cfg)); } catch (e) {} }
-  function configured(){ return !!(cfg.user && cfg.key); }
+  function configured(){ return !!(cfg.host && cfg.user && cfg.pass); }
+  function topic(n){ return cfg.topic + '/' + n; }
+  function cleanHost(h){ return h.trim().replace(/^[a-z]+:\/\//i, '').split('/')[0].split(':')[0]; }
 
-  var confirmed = null, lastSeen = null, target = null, sentAt = 0, lastSent = 0;
-  var pendingVal = null, timer = null, polling = false, dragging = false, noConfirm = false;
-  var ONLINE_MS = 75000, SEND_GAP = 2500, POLL_MS = 5000;
+  var client = null, conn = 'off', connStart = 0;
+  var confirmed = null, lastSeen = null, espOnline = null;
+  var target = null, sentAt = 0, lastSent = 0, pendingVal = null, timer = null;
+  var dragging = false, noConfirm = false;
+  var SEND_GAP = 200, CONFIRM_MS = 6000, CONNECT_WARN_MS = 12000;
 
   function clamp(v){ return Math.max(0, Math.min(100, v)); }
-  function base(feed){ return 'https://io.adafruit.com/api/v2/' + encodeURIComponent(cfg.user) + '/feeds/' + encodeURIComponent(feed) + '/data'; }
-
-  function call(url, opts){
-    opts = opts || {};
-    opts.headers = { 'X-AIO-Key': cfg.key, 'Content-Type': 'application/json' };
-    return fetch(url, opts).then(function(r){
-      if (r.status === 401 || r.status === 403) throw new Error('auth');
-      if (r.status === 404) throw new Error('notfound');
-      if (r.status === 429) throw new Error('rate');
-      if (!r.ok) throw new Error('http');
-      return r.json();
-    });
-  }
-  function msg(e){
-    if (e.message === 'auth') return 'Your username or key was rejected. Check settings.';
-    if (e.message === 'notfound') return 'Feed not found, or it has no data yet. Check the feed keys in settings.';
-    if (e.message === 'rate') return 'Too many updates. Wait a moment and try again.';
-    if (e.message === 'http') return 'The server returned an error. Try again shortly.';
-    return 'Can\u2019t reach the server. Check your internet connection.';
-  }
   function setErr(t){ var el = $('err'); el.textContent = t || ''; el.className = t ? 'err show' : 'err'; }
 
   function ago(d){
@@ -196,8 +182,65 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--accent
     return Math.floor(s / 3600) + 'h ago';
   }
 
+  function disconnect(){
+    if (client) { try { client.end(true); } catch (e) {} }
+    client = null; conn = 'off';
+  }
+
+  function connect(){
+    disconnect();
+    confirmed = null; lastSeen = null; espOnline = null; target = null; noConfirm = false;
+    if (!configured()) { render(); return; }
+    if (typeof mqtt === 'undefined') { setErr('Couldn’t load the connection library. Check your internet connection and reload the page.'); render(); return; }
+    conn = 'connecting'; connStart = Date.now(); render();
+    var c = mqtt.connect('wss://' + cfg.host + ':8084/mqtt', {
+      username: cfg.user, password: cfg.pass,
+      clientId: 'ledpage-' + Math.random().toString(16).slice(2, 10),
+      clean: true, keepalive: 30, reconnectPeriod: 4000, connectTimeout: 10000
+    });
+    client = c;
+    c.on('connect', function(){
+      if (c !== client) return;
+      conn = 'up'; setErr('');
+      c.subscribe([topic('status'), topic('online')], { qos: 1 });
+      render();
+    });
+    c.on('message', function(t, buf){
+      if (c !== client) return;
+      var s = buf.toString().trim();
+      if (t === topic('status')) {
+        var v = parseInt(s, 10);
+        if (!isNaN(v)) {
+          confirmed = clamp(v); lastSeen = new Date();
+          if (target !== null && target === confirmed) { target = null; noConfirm = false; }
+        }
+      } else if (t === topic('online')) {
+        espOnline = (s === '1');
+      }
+      render();
+    });
+    c.on('error', function(e){
+      if (c !== client) return;
+      var m = String(e && e.message || '').toLowerCase();
+      var code = e && e.code;
+      if (code === 4 || code === 5 || code === 134 || code === 135 || /not authori|bad user/.test(m)) {
+        setErr('The server rejected your username or password. Check settings.');
+        disconnect();
+      } else {
+        setErr('Can’t reach the server. Check the server address and your internet connection.');
+      }
+      render();
+    });
+    c.on('reconnect', function(){ if (c === client && conn !== 'up') { conn = 'connecting'; render(); } });
+    c.on('close', function(){
+      if (c !== client) return;
+      if (conn === 'up') { conn = 'connecting'; connStart = Date.now(); }
+      render();
+    });
+  }
+
   function render(){
-    var online = lastSeen && (Date.now() - lastSeen.getTime() < ONLINE_MS);
+    var online = espOnline === true && conn === 'up';
     $('badge').className = online ? 'badge ok' : 'badge';
     $('badgeText').textContent = online ? 'Online' : 'Offline';
 
@@ -207,12 +250,16 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--accent
     st.style.setProperty('--lvl', on ? (confirmed / 100).toFixed(2) : '0');
     $('halo').style.setProperty('--halo', on ? (0.3 + confirmed / 100 * 0.5).toFixed(2) : '0');
 
-    if (confirmed === null) $('stMain').textContent = configured() ? 'Waiting for ESP32' : 'Not set up';
-    else $('stMain').textContent = confirmed === 0 ? 'Off' : 'On at ' + confirmed + '%';
+    var main;
+    if (!configured()) main = 'Not set up';
+    else if (confirmed === null) main = conn === 'up' ? 'Waiting for ESP32' : 'Connecting…';
+    else main = confirmed === 0 ? 'Off' : 'On at ' + confirmed + '%';
+    $('stMain').textContent = main;
 
-    var note = '\u00a0';
-    if (target !== null && target !== confirmed) note = 'Sending ' + target + '%\u2026';
+    var note = ' ';
+    if (target !== null && target !== confirmed) note = 'Sending ' + target + '%…';
     else if (noConfirm) note = 'No confirmation from ESP32';
+    else if (confirmed !== null && espOnline === false) note = 'ESP32 is offline · last known level';
     else if (confirmed !== null) note = 'Confirmed by ESP32';
     $('stNote').textContent = note;
 
@@ -226,36 +273,19 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--accent
     }
 
     $('updated').textContent = lastSeen ? 'Updated ' + ago(lastSeen) : 'Not updated yet';
-    $('conn').textContent = configured() ? 'Connected' : 'Not connected';
-  }
-
-  function poll(){
-    if (!configured() || polling) return;
-    polling = true;
-    call(base(cfg.status) + '/last').then(function(d){
-      var v = parseInt(d.value, 10);
-      if (!isNaN(v)) {
-        confirmed = clamp(v);
-        lastSeen = new Date(d.created_at);
-        if (target !== null && target === confirmed) { target = null; noConfirm = false; }
-      }
-      setErr('');
-    }).catch(function(e){ setErr(msg(e)); }).then(function(){
-      if (target !== null && Date.now() - sentAt > 15000) { target = null; noConfirm = true; }
-      polling = false; render();
-    });
+    $('conn').textContent = !configured() ? 'Not connected' : conn === 'up' ? 'Connected' : conn === 'connecting' ? 'Connecting…' : 'Disconnected';
   }
 
   function sendNow(v){
+    if (!client) { target = null; render(); return; }
     lastSent = Date.now(); sentAt = lastSent; noConfirm = false;
-    call(base(cfg.cmd), { method: 'POST', body: JSON.stringify({ value: String(v) }) }).then(function(){
-      setErr('');
-      setTimeout(poll, 1500); setTimeout(poll, 4000);
-    }).catch(function(e){ setErr(msg(e)); target = null; render(); });
+    client.publish(topic('brightness'), String(v), { qos: 1, retain: true }, function(err){
+      if (err) { setErr('Couldn’t send. Try again.'); target = null; render(); }
+    });
   }
   function queue(v){
     if (!configured()) { openSettings(); return; }
-    target = v; render();
+    target = v; sentAt = Date.now(); render();
     pendingVal = v;
     var wait = Math.max(0, SEND_GAP - (Date.now() - lastSent));
     clearTimeout(timer);
@@ -278,33 +308,37 @@ input[type=text]:focus,input[type=password]:focus{outline:2px solid var(--accent
   });
 
   function openSettings(){
-    $('fUser').value = cfg.user; $('fKey').value = cfg.key; $('fCmd').value = cfg.cmd; $('fStatus').value = cfg.status;
+    $('fHost').value = cfg.host; $('fUser').value = cfg.user; $('fKey').value = cfg.pass; $('fTopic').value = cfg.topic;
     $('settings').hidden = false;
   }
   $('gear').addEventListener('click', function(){ $('settings').hidden ? openSettings() : ($('settings').hidden = true); });
   $('saveBtn').addEventListener('click', function(){
+    cfg.host = cleanHost($('fHost').value);
     cfg.user = $('fUser').value.trim();
-    cfg.key = $('fKey').value.trim();
-    cfg.cmd = $('fCmd').value.trim() || 'led-brightness';
-    cfg.status = $('fStatus').value.trim() || 'led-status';
-    saveCfg();
-    confirmed = null; lastSeen = null; target = null; setErr('');
+    cfg.pass = $('fKey').value;
+    cfg.topic = $('fTopic').value.trim().replace(/^\/+|\/+$/g, '') || 'led';
+    saveCfg(); setErr('');
     $('settings').hidden = true;
-    render(); poll();
+    connect();
   });
   $('clearBtn').addEventListener('click', function(){
-    cfg = { user:'', key:'', cmd:'led-brightness', status:'led-status' };
+    disconnect();
+    cfg = defaults();
     try { localStorage.removeItem(STORE); } catch (e) {}
-    confirmed = null; lastSeen = null; target = null; setErr('');
+    confirmed = null; lastSeen = null; espOnline = null; target = null; setErr('');
     openSettings(); render();
   });
 
-  setInterval(function(){ if (!document.hidden) poll(); }, POLL_MS);
-  setInterval(render, 1000);
-  document.addEventListener('visibilitychange', function(){ if (!document.hidden) poll(); });
+  setInterval(function(){
+    if (target !== null && Date.now() - sentAt > CONFIRM_MS) { target = null; noConfirm = true; }
+    if (conn === 'connecting' && Date.now() - connStart > CONNECT_WARN_MS && !$('err').textContent) {
+      setErr('Can’t reach the server. Check the server address and your internet connection.');
+    }
+    render();
+  }, 1000);
 
   render();
-  if (!configured()) openSettings(); else poll();
+  if (!configured()) openSettings(); else connect();
 })();
 </script>
 </body>
